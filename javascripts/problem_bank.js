@@ -5,12 +5,10 @@
  *    - 輸入題號／編號／關鍵字時：同時檢索「公開 + 不公開 (unlisted)」全部題庫，精準題號排第一。
  * 2. 題目頁 YouTube 時間戳記一鍵跳轉播放
  * 3. 按需載入 MathJax（僅在含有 LaTeX 公式的頁面載入，大幅加速手機版開啟速度）
- * 4. 右上角全站搜尋雙引號精準過濾支援
  */
 document.addEventListener("DOMContentLoaded", () => {
   initOnDemandMathJax();
   initTimestampButtons();
-  initTopBarExactSearch();
   initHomepageProblemBank();
 });
 
@@ -52,34 +50,19 @@ function initTimestampButtons() {
   });
 }
 
-/* 3️⃣ 右上角 MkDocs 內建搜尋列雙引號精準過濾 */
-function initTopBarExactSearch() {
-  const targetNode = document.querySelector(".md-search-result");
-  if (!targetNode) return;
-
-  const observer = new MutationObserver(() => {
-    const searchInput = document.querySelector(".md-search__input");
-    if (!searchInput) return;
-
-    const rawQuery = searchInput.value.trim();
-    const isExact =
-      rawQuery.startsWith('"') && rawQuery.endsWith('"') && rawQuery.length > 2;
-    const phrase = isExact ? rawQuery.slice(1, -1).toLowerCase() : "";
-
-    document.querySelectorAll(".md-search-result__item").forEach((item) => {
-      if (!isExact) {
-        item.style.display = "";
-        return;
-      }
-      const text = (item.textContent || "").toLowerCase();
-      item.style.display = text.includes(phrase) ? "" : "none";
-    });
-  });
-
-  observer.observe(targetNode, { childList: true, subtree: true });
+/* 3️⃣ 首頁即時檢索與多維度篩選系統 */
+function normalizeCode(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
 }
 
-/* 4️⃣ 首頁即時檢索與多維度篩選系統 */
+function normalizeAlnumOnly(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[\s_.-]+/g, "");
+}
+
 function initHomepageProblemBank() {
   const app = document.getElementById("sg-problem-bank-app");
   if (!app) return;
@@ -112,20 +95,39 @@ function initHomepageProblemBank() {
   let renderedCount = 0;
 
   const urlParams = new URLSearchParams(window.location.search);
+  const indexVer = app.getAttribute("data-index-ver") || "";
+  const indexUrl =
+    "assets/videos_index.json" + (indexVer ? `?v=${encodeURIComponent(indexVer)}` : "");
 
-  fetch("assets/videos_index.json")
+  fetch(indexUrl)
     .then((res) => {
       if (!res.ok) throw new Error("無法載入題庫索引");
       return res.json();
     })
     .then((data) => {
-      allVideos = data.map((item) => ({
-        ...item,
-        _searchLower: `${item.t} ${item.s} ${item.y} ${item.u} ${item.k}`.toLowerCase(),
-        _titleLower: item.t.toLowerCase(),
-        _compactTitle: item.t.toLowerCase().replace(/\s+/g, ""),
-        _kwTokens: (item.k || "").toLowerCase().split(/\s+/).filter(Boolean),
-      }));
+      allVideos = data.map((item) => {
+        const kwRawTokens = (item.k || "").toLowerCase().split(/\s+/).filter(Boolean);
+        const normKwSet = new Set();
+        kwRawTokens.forEach((tok) => {
+          const n1 = normalizeCode(tok);
+          const n2 = normalizeAlnumOnly(tok);
+          if (n1) normKwSet.add(n1);
+          if (n2) normKwSet.add(n2);
+        });
+        const normTitle = normalizeCode(item.t);
+        const alnumTitle = normalizeAlnumOnly(item.t);
+        const normKwTokens = Array.from(normKwSet);
+        return {
+          ...item,
+          _searchLower: `${item.t} ${item.s} ${item.y} ${item.u} ${item.k}`.toLowerCase(),
+          _titleLower: item.t.toLowerCase(),
+          _normTitle: normTitle,
+          _alnumTitle: alnumTitle,
+          _kwTokens: kwRawTokens,
+          _normKwTokens: normKwTokens,
+          _normSearch: `${normTitle} ${alnumTitle} ${normKwTokens.join(" ")}`,
+        };
+      });
       publicVideos = allVideos.filter((v) => v.p === 1);
 
       populateCategoryOptions();
@@ -228,43 +230,85 @@ function initHomepageProblemBank() {
 
     const { exactPhrase, tokens } = parseQueryTokens(rawQ);
     const singleToken = tokens.length === 1 ? tokens[0] : "";
-    const compactQuery = rawQ.trim().toLowerCase().replace(/\s+/g, "");
+    const normWholeQuery = normalizeCode(rawQ.trim());
+    const alnumWholeQuery = normalizeAlnumOnly(rawQ.trim());
+    const isCodeLikeMultiToken =
+      tokens.length >= 2 && /^[a-z0-9._-]+$/i.test(normWholeQuery);
 
     // 核心邏輯：有輸入搜尋文字時才開放檢索不公開影片；空白瀏覽時只顯示公開影片！
     const sourcePool = hasSearchText ? allVideos : publicVideos;
+    const hasDropdownFilter = Boolean(cat || school || year);
+
+    const matchesTextQuery = (v) => {
+      if (exactPhrase) {
+        const normExact = normalizeCode(exactPhrase);
+        return (
+          v._searchLower.includes(exactPhrase) ||
+          (normExact.length >= 2 && v._normSearch.includes(normExact))
+        );
+      }
+      if (tokens.length > 0) {
+        // 支援中間含空白／底線／連字號的講義代碼雙向互搜（例如輸入 "inea 1"、"als 16 3"、"jhbt 101 34"）
+        if (
+          isCodeLikeMultiToken &&
+          (v._normSearch.includes(normWholeQuery) ||
+            (alnumWholeQuery && v._normSearch.includes(alnumWholeQuery)))
+        ) {
+          return true;
+        }
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          const normTok = normalizeCode(tok);
+          if (
+            !v._searchLower.includes(tok) &&
+            !(normTok.length >= 2 && v._normSearch.includes(normTok))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
 
     filteredVideos = sourcePool.filter((v) => {
       if (cat && v.c !== cat) return false;
       if (school && v.s !== school) return false;
       if (year && v.y !== year) return false;
-      if (exactPhrase && !v._searchLower.includes(exactPhrase)) return false;
-      if (tokens.length > 0) {
-        // 支援中間有無空白的講義代碼（例如輸入 loga46 可命中 "loga 46"，反之亦然）
-        if (tokens.length === 2 && v._compactTitle.includes(compactQuery)) {
-          return true;
-        }
-        for (let i = 0; i < tokens.length; i++) {
-          if (!v._searchLower.includes(tokens[i])) return false;
-        }
-      }
-      return true;
+      return matchesTextQuery(v);
     });
 
-    // 將題號／編號「完全吻合」的結果排在最上方（例如搜 eva2 時，eva2 排在 eva20 前面）
+    // 將題號／編號「完全吻合」的結果排在最上方（例如搜 pan1 時，pan_1 排在 pan_10 前面）
     if (hasSearchText) {
-      const target = singleToken || compactQuery;
+      const targetLow = singleToken || rawQ.trim().toLowerCase();
+      const targetNorm = normWholeQuery;
+      const targetAlnum = alnumWholeQuery;
       filteredVideos = [...filteredVideos].sort((a, b) => {
         const score = (item) => {
           if (
-            item._titleLower === target ||
-            item._compactTitle === target ||
-            item._kwTokens.includes(target)
+            item._titleLower === targetLow ||
+            item._kwTokens.includes(targetLow) ||
+            (targetNorm &&
+              (item._normTitle === targetNorm || item._normKwTokens.includes(targetNorm))) ||
+            (targetAlnum &&
+              (item._alnumTitle === targetAlnum || item._normKwTokens.includes(targetAlnum)))
           ) {
             return 0;
           }
           // 處理同名多版本如 "eva2（版本 1）"
-          if (item._titleLower.startsWith(target + "（")) return 1;
-          if (item._titleLower.startsWith(target) || item._compactTitle.startsWith(target)) return 2;
+          if (
+            item._titleLower.startsWith(targetLow + "（") ||
+            (targetNorm && item._normTitle.startsWith(targetNorm + "（"))
+          ) {
+            return 1;
+          }
+          if (
+            item._titleLower.startsWith(targetLow) ||
+            (targetNorm &&
+              (item._normTitle.startsWith(targetNorm) ||
+                item._normKwTokens.some((k) => k.startsWith(targetNorm))))
+          ) {
+            return 2;
+          }
           return 3;
         };
         return score(a) - score(b);
@@ -294,8 +338,30 @@ function initHomepageProblemBank() {
     resultsList.hidden = false;
 
     if (filteredVideos.length === 0) {
-      statusBar.textContent = "😕 找不到符合條件的解析影片，請確認題號拼寫或清除上方分類篩選條件再試一次。";
       loadMoreBtn.hidden = true;
+      if (hasSearchText && hasDropdownFilter) {
+        const globalHitsCount = allVideos.filter(matchesTextQuery).length;
+        if (globalHitsCount > 0) {
+          statusBar.textContent = "";
+          const msgSpan = document.createElement("span");
+          msgSpan.textContent = `😕 目前選取的分類篩選下無結果，但全站其實有 ${globalHitsCount.toLocaleString()} 部相符影片！`;
+          const rescueBtn = document.createElement("button");
+          rescueBtn.type = "button";
+          rescueBtn.className = "sg-reset-filter-btn";
+          rescueBtn.textContent = `👉 點此清除分類限制（顯示這 ${globalHitsCount.toLocaleString()} 部）`;
+          rescueBtn.addEventListener("click", () => {
+            catSelect.value = "";
+            schoolSelect.value = "";
+            yearSelect.value = "";
+            updateDependentFilters();
+            applyFilters();
+          });
+          statusBar.appendChild(msgSpan);
+          statusBar.appendChild(rescueBtn);
+          return;
+        }
+      }
+      statusBar.textContent = "😕 找不到符合條件的解析影片，請確認題號拼寫是否正確再試一次。";
       return;
     }
 
